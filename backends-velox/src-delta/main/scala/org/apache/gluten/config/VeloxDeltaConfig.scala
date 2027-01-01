@@ -23,6 +23,8 @@ class VeloxDeltaConfig(conf: SQLConf) extends GlutenCoreConfig(conf) {
 
   def enableNativeWrite: Boolean = getConf(ENABLE_NATIVE_WRITE)
 
+  def enableStatsFromParquetFooter: Boolean = getConf(ENABLE_STATS_FROM_PARQUET_FOOTER)
+
   def enableNativeDmlRowIndexScan: Boolean = getConf(ENABLE_NATIVE_DML_ROW_INDEX_SCAN)
 
   def enableChangeDataFeedScan: Boolean = getConf(ENABLE_CHANGE_DATA_FEED_SCAN)
@@ -44,6 +46,16 @@ object VeloxDeltaConfig extends ConfigRegistry {
       .doc("Enable native Delta Lake write for Velox backend.")
       .booleanConf
       .createWithDefault(false)
+
+  val ENABLE_STATS_FROM_PARQUET_FOOTER: ConfigEntry[Boolean] =
+    buildConf("spark.gluten.sql.columnar.backend.velox.delta.statsFromParquetFooter")
+      .experimental()
+      .doc(
+        "Take the Delta file statistics of native writes from the footer of the written Parquet " +
+          "file where they are exactly what Delta computes, instead of aggregating the rows a " +
+          "second time. Other statistics are still aggregated. Spark 4.x.")
+      .booleanConf
+      .createWithDefault(true)
 
   val ENABLE_NATIVE_DML_ROW_INDEX_SCAN: ConfigEntry[Boolean] =
     buildConf("spark.gluten.sql.columnar.backend.velox.delta.enableNativeDmlRowIndexScan")

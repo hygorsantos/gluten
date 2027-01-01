@@ -63,6 +63,8 @@ class GlutenDeltaStatsLifecycleSuite extends GlutenQueryTest with SharedSparkSes
       .set("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
       .set("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog")
       .set(VeloxDeltaConfig.ENABLE_NATIVE_WRITE.key, "true")
+      // These tests are about the statistics plan and its worker thread.
+      .set(VeloxDeltaConfig.ENABLE_STATS_FROM_PARQUET_FOOTER.key, "false")
       .set("spark.databricks.delta.stats.collect", "true")
       .set("spark.databricks.delta.optimizeWrite.enabled", "false")
       .set("spark.databricks.delta.properties.defaults.writePartitionColumnsToParquet", "false")

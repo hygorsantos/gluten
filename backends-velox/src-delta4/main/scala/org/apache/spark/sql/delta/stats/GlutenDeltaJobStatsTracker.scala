@@ -19,7 +19,7 @@ package org.apache.spark.sql.delta.stats
 import org.apache.gluten.backendsapi.BackendsApiManager
 import org.apache.gluten.backendsapi.velox.VeloxBatchType
 import org.apache.gluten.columnarbatch.ColumnarBatches
-import org.apache.gluten.config.GlutenConfig
+import org.apache.gluten.config.{GlutenConfig, VeloxDeltaConfig}
 import org.apache.gluten.execution._
 import org.apache.gluten.expression.{ConverterUtils, TransformerState}
 import org.apache.gluten.extension.columnar.heuristic.HeuristicTransform
@@ -37,7 +37,7 @@ import org.apache.spark.TaskContext
 import org.apache.spark.internal.Logging
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, EmptyRow, Expression, RuntimeReplaceable, SortOrder, SpecificInternalRow}
+import org.apache.spark.sql.catalyst.expressions.{Attribute, BindReferences, EmptyRow, Expression, JoinedRow, RuntimeReplaceable, SortOrder, SpecificInternalRow}
 import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, Complete, DeclarativeAggregate}
 import org.apache.spark.sql.catalyst.expressions.codegen.GenerateMutableProjection
 import org.apache.spark.sql.execution.{ColumnarCollapseTransformStages, ColumnarInputAdapter, LeafExecNode, ProjectExec, SparkPlan}
@@ -46,7 +46,7 @@ import org.apache.spark.sql.execution.datasources.{BasicWriteJobStatsTracker, Wr
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.vectorized.ColumnarBatch
 import org.apache.spark.task.TaskResources
-import org.apache.spark.util.{SparkDirectoryUtil, Utils}
+import org.apache.spark.util.{SerializableConfiguration, SparkDirectoryUtil, Utils}
 
 import com.google.common.collect.Lists
 import org.apache.hadoop.conf.Configuration
@@ -75,6 +75,8 @@ private[stats] class GlutenDeltaJobStatsTracker(val delegate: DeltaJobStatistics
   private val dataCols = delegate.dataCols
   private val statsColExpr = delegate.statsColExpr
 
+  private val srlHadoopConf = new SerializableConfiguration(hadoopConf)
+
   private val rootUri = path.getFileSystem(hadoopConf).makeQualified(path).toUri
 
   override def newTaskInstance(): WriteTaskStatsTracker = {
@@ -83,13 +85,24 @@ private[stats] class GlutenDeltaJobStatsTracker(val delegate: DeltaJobStatistics
         assert(ae.mode == Complete)
         ae
     }
-    val plan = createStatsPlan(dataCols, aggregates)
+    val footerAggregates = if (VeloxDeltaConfig.get.enableStatsFromParquetFooter) {
+      aggregates.flatMap(ae => GlutenDeltaFooterStats.translate(ae, dataCols).map(ae -> _))
+    } else {
+      Seq.empty
+    }
+    val planAggregates = aggregates.filterNot(ae => footerAggregates.exists(_._1 eq ae))
+    val statsEvaluator =
+      new StatsEvaluator(statsColExpr, planAggregates, footerAggregates, srlHadoopConf.value)
+    if (planAggregates.isEmpty) {
+      return new GlutenDeltaFooterStatsTracker(statsEvaluator)
+    }
+    val plan = createStatsPlan(dataCols, planAggregates)
     plan match {
       case WholeStageTransformer(child: TransformSupport, _) if supportsNativeStats(child) =>
         if (Utils.isTesting) {
           statsPlanObserver.foreach(_(new Path(rootUri), child))
         }
-        new GlutenDeltaTaskStatsTracker(statsColExpr, aggregates, child)
+        new GlutenDeltaTaskStatsTracker(statsEvaluator, child)
       case _ =>
         logOnLevel(
           GlutenConfig.get.validationLogLevel,
@@ -170,10 +183,98 @@ object GlutenDeltaJobStatsTracker extends Logging {
     }
   }
 
+  /**
+   * Turns the aggregation buffers of one file into Delta's statistics JSON. The values of
+   * `planAggregates` come from the statistics plan, those of `footerAggregates` from the footer of
+   * the written file.
+   */
+  private class StatsEvaluator(
+      statsColExpr: Expression,
+      planAggregates: Seq[AggregateExpression],
+      footerAggregates: Seq[(AggregateExpression, GlutenDeltaFooterStats.FooterAggregate)],
+      hadoopConf: Configuration) {
+    private def functions(aggregates: Seq[AggregateExpression]): Seq[DeclarativeAggregate] =
+      aggregates.map(_.aggregateFunction.asInstanceOf[DeclarativeAggregate])
+
+    private val planFunctions = functions(planAggregates)
+    private val footerFunctions = functions(footerAggregates.map(_._1))
+
+    private def initialBuffer(functions: Seq[DeclarativeAggregate]): InternalRow = {
+      val initializeStats = GenerateMutableProjection.generate(
+        expressions = functions.flatMap(_.initialValues),
+        inputSchema = Seq.empty,
+        useSubexprElimination = false
+      )
+      val buffer = new SpecificInternalRow(functions.flatMap(_.aggBufferAttributes).map(_.dataType))
+      initializeStats.target(buffer).apply(EmptyRow)
+    }
+
+    /** The buffer of the plan's aggregates before any input. */
+    val emptyPlanBuffer: InternalRow = initialBuffer(planFunctions)
+
+    private val resultExpr: Expression = statsColExpr.transform {
+      case ae: AggregateExpression if ae.aggregateFunction.isInstanceOf[DeclarativeAggregate] =>
+        ae.aggregateFunction.asInstanceOf[DeclarativeAggregate].evaluateExpression
+    }
+    // Spark 4.x may keep RuntimeReplaceable nodes (for example, named_struct inside to_json) in
+    // stats expressions. Those nodes cannot be codegen-ed and their eval path expects null input.
+    // Replace them with concrete expressions, then bind once and evaluate interpretively.
+    private val normalizedResultExpr: Expression = resultExpr.transformDown {
+      case runtimeReplaceable: RuntimeReplaceable => runtimeReplaceable.replacement
+    }
+    private val getStatsExpr: Expression = BindReferences.bindReference(
+      normalizedResultExpr,
+      (planFunctions ++ footerFunctions).flatMap(_.aggBufferAttributes))
+
+    /** Must run after the writer has closed the file. */
+    def toJson(filePath: String, writtenRows: Long, planBuffer: InternalRow): String = {
+      val footerBuffer = if (footerAggregates.isEmpty || writtenRows == 0) {
+        // The native writer leaves no readable footer behind when it gets no rows.
+        initialBuffer(footerFunctions)
+      } else {
+        GlutenDeltaFooterStats.read(filePath, hadoopConf, footerAggregates.map(_._2), writtenRows)
+      }
+      Option(getStatsExpr.eval(new JoinedRow(planBuffer, footerBuffer))).map(_.toString).orNull
+    }
+  }
+
+  /** Takes every statistic from the Parquet footer. Rows are only counted. */
+  private class GlutenDeltaFooterStatsTracker(statsEvaluator: StatsEvaluator)
+    extends WriteTaskStatsTracker {
+    private val resultJsonMap: mutable.Map[String, String] = mutable.Map()
+    private var currentPath: String = _
+    private var writtenRows: Long = 0L
+
+    override def newPartition(partitionValues: InternalRow): Unit = {}
+
+    override def newFile(filePath: String): Unit = {
+      assert(currentPath == null)
+      currentPath = filePath
+      writtenRows = 0L
+    }
+
+    override def newRow(filePath: String, row: InternalRow): Unit = {
+      assert(filePath == currentPath)
+      row match {
+        case t: TerminalRow => writtenRows += t.batch().numRows()
+        case _ =>
+      }
+    }
+
+    override def closeFile(filePath: String): Unit = {
+      assert(filePath == currentPath)
+      resultJsonMap(new Path(filePath).getName) =
+        statsEvaluator.toJson(filePath, writtenRows, statsEvaluator.emptyPlanBuffer)
+      currentPath = null
+    }
+
+    override def getFinalStats(taskCommitTime: Long): WriteTaskStats =
+      DeltaFileStatistics(resultJsonMap.toMap)
+  }
+
   /** A columnar-based statistics collection for Gluten + Delta Lake. */
   private class GlutenDeltaTaskStatsTracker(
-      statsColExpr: Expression,
-      aggregates: Seq[AggregateExpression],
+      statsEvaluator: StatsEvaluator,
       wholeStageTransformer: TransformSupport)
     extends WriteTaskStatsTracker {
     // We use one single thread to ensure the statistic files are written in serial.
@@ -184,32 +285,6 @@ object GlutenDeltaJobStatsTracker extends Logging {
       Map.empty[String, String].asJava)
     private val c2r = new VeloxColumnarToRowExec.Converter(new SQLMetric("convertTime"))
     private val inputBatchQueue = new SynchronousQueue[Option[ColumnarBatch]]()
-    private val declarativeAggregates: Seq[DeclarativeAggregate] = aggregates.map {
-      ae => ae.aggregateFunction.asInstanceOf[DeclarativeAggregate]
-    }
-    private val resultExpr: Expression = statsColExpr.transform {
-      case ae: AggregateExpression if ae.aggregateFunction.isInstanceOf[DeclarativeAggregate] =>
-        ae.aggregateFunction.asInstanceOf[DeclarativeAggregate].evaluateExpression
-    }
-    private val aggBufferAttrs: Seq[Attribute] =
-      declarativeAggregates.flatMap(_.aggBufferAttributes)
-    private val emptyRow: InternalRow = {
-      val initializeStats = GenerateMutableProjection.generate(
-        expressions = declarativeAggregates.flatMap(_.initialValues),
-        inputSchema = Seq.empty,
-        useSubexprElimination = false
-      )
-      val buffer = new SpecificInternalRow(aggBufferAttrs.map(_.dataType))
-      initializeStats.target(buffer).apply(EmptyRow)
-    }
-    // Spark 4.x may keep RuntimeReplaceable nodes (for example, named_struct inside to_json) in
-    // stats expressions. Those nodes cannot be codegen-ed and their eval path expects null input.
-    // Replace them with concrete expressions, then bind once and evaluate interpretively.
-    private val normalizedResultExpr: Expression = resultExpr.transformDown {
-      case runtimeReplaceable: RuntimeReplaceable => runtimeReplaceable.replacement
-    }
-    private val getStatsExpr: Expression =
-      BindReferences.bindReference(normalizedResultExpr, aggBufferAttrs)
     private val taskContext = TaskContext.get()
     private val veloxAggTask: ColumnarBatchOutIterator = {
       val substraitContext = new SubstraitContext
@@ -244,6 +319,7 @@ object GlutenDeltaJobStatsTracker extends Logging {
 
     private var currentPath: String = _
     private var currentJsonFuture: Future[String] = _
+    private var writtenRows: Long = 0L
 
     // Registered after TaskResources, so Spark's reverse listener order stops the worker first.
     // A recycler holds the registry lock, which the worker may need to wrap its output batch.
@@ -276,6 +352,7 @@ object GlutenDeltaJobStatsTracker extends Logging {
 
     override def newFile(filePath: String): Unit = {
       assert(currentPath == null)
+      writtenRows = 0L
       veloxAggTask.addIteratorSplits(Array(newIteratorFromInputQueue()))
       veloxAggTask.requestBarrier()
       currentJsonFuture = resultThreadRunner.submit(new Callable[String] {
@@ -287,10 +364,10 @@ object GlutenDeltaJobStatsTracker extends Logging {
           try {
             val batch = if (veloxAggTask.hasNext) Some(veloxAggTask.next()) else None
             try {
-              val row: InternalRow = batch match {
+              val buffer: InternalRow = batch match {
                 case None =>
                   // No input was received. Returns the default aggregation values.
-                  emptyRow
+                  statsEvaluator.emptyPlanBuffer
                 case Some(output) =>
                   assert(!veloxAggTask.hasNext)
                   val rows = c2r.toRowIterator(output).toSeq
@@ -299,7 +376,8 @@ object GlutenDeltaJobStatsTracker extends Logging {
                     "Only one single output row is expected from the global aggregation.")
                   rows.head
               }
-              Option(getStatsExpr.eval(row)).map(_.toString).orNull
+              // The input ends in closeFile, so the writer has closed the file by now.
+              statsEvaluator.toJson(filePath, writtenRows, buffer)
             } finally {
               batch.foreach(_.close())
             }
@@ -338,6 +416,7 @@ object GlutenDeltaJobStatsTracker extends Logging {
         case _: PlaceholderRow =>
         case t: TerminalRow =>
           val batch = t.batch()
+          writtenRows += batch.numRows()
           // Counts up the reference count for the batch since it
           // will be consumed by Velox aggregation task asynchronously.
           ColumnarBatches.retain(batch)

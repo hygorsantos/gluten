@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.delta
 
-import org.apache.gluten.config.{GlutenConfig, VeloxConfig}
+import org.apache.gluten.config.{GlutenConfig, VeloxConfig, VeloxDeltaConfig}
 import org.apache.gluten.execution.{HashAggregateExecTransformer, RowToVeloxColumnarExec, VeloxColumnarToCarrierRowExec}
 
 import org.apache.spark.SparkConf
@@ -54,6 +54,8 @@ class GlutenDeltaStatsFallbackSuite extends QueryTest with DeltaSQLCommandTest {
       .set(SQLConf.ADAPTIVE_EXECUTION_ENABLED.key, "false")
       .set(SQLConf.SESSION_LOCAL_TIMEZONE.key, "UTC")
       .set(DeltaSQLConf.DELTA_COLLECT_STATS.key, "true")
+      // These tests are about the statistics plan and what replaces it.
+      .set(VeloxDeltaConfig.ENABLE_STATS_FROM_PARQUET_FOOTER.key, "false")
       .set("spark.databricks.delta.optimizeWrite.enabled", "false")
   }
 
