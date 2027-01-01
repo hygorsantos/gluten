@@ -48,7 +48,7 @@ class GlutenS3FileSystem : public velox::filesystems::S3FileSystem {
  private:
   bool uploadPartAsync() const;
   std::shared_ptr<folly::CPUThreadPoolExecutor> uploadThreadPool(uint32_t uploadThreads);
-  Aws::S3::S3Client* writeClient();
+  std::shared_ptr<Aws::S3::S3Client> writeClient();
 
   std::string bucketName_;
   std::shared_ptr<velox::filesystems::S3Config> s3Config_;

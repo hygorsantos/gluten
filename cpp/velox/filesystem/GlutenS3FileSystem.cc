@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -47,10 +48,8 @@
 #include <aws/s3/model/PutObjectRequest.h>
 #include <aws/s3/model/UploadPartRequest.h>
 #include <folly/Conv.h>
-#include <folly/ScopeGuard.h>
 #include <folly/executors/CPUThreadPoolExecutor.h>
 #include <folly/executors/thread_factory/NamedThreadFactory.h>
-#include <folly/synchronization/ThrottledLifoSem.h>
 #include <glog/logging.h>
 
 #include "velox/common/base/StatsReporter.h"
@@ -96,10 +95,11 @@ std::optional<std::string> getS3ConfigValue(
     const std::shared_ptr<const velox::config::ConfigBase>& config,
     std::string_view bucketName,
     std::string_view suffix) {
-  if (auto value = config->get<std::string>(bucketS3ConfigKey(bucketName, suffix))) {
+  // S3Config::configValue also accepts the deprecated "hive.s3." prefix.
+  if (auto value = filesystems::S3Config::configValue(*config, bucketS3ConfigKey(bucketName, suffix))) {
     return value;
   }
-  return config->get<std::string>(baseS3ConfigKey(suffix));
+  return filesystems::S3Config::configValue(*config, baseS3ConfigKey(suffix));
 }
 
 std::optional<std::string> getS3ConfigValue(
@@ -278,75 +278,93 @@ std::shared_ptr<folly::CPUThreadPoolExecutor> createUploadThreadPool(uint32_t up
       uploadThreads, std::make_shared<folly::NamedThreadFactory>("s3-upload-thread"));
 }
 
+// Uploads the parts of a multipart upload on a shared thread pool. All public methods are called by one thread, the
+// writer. Upload threads only read the buffer of their part and set its outcome under 'mutex_', so buffers are
+// allocated from and returned to 'pool_' by the writer alone.
 class GlutenS3WriteFile : public velox::WriteFile {
  public:
   GlutenS3WriteFile(
       std::string_view path,
-      Aws::S3::S3Client* client,
+      std::shared_ptr<Aws::S3::S3Client> client,
       velox::memory::MemoryPool* pool,
       size_t minPartSize,
       uint32_t maxConcurrentUploadNum,
       std::shared_ptr<folly::CPUThreadPoolExecutor> uploadThreadPool)
-      : client_(client),
+      : client_(std::move(client)),
         pool_(pool),
         minPartSize_(minPartSize),
-        uploadThrottle_(std::make_unique<folly::ThrottledLifoSem>(maxConcurrentUploadNum)),
+        maxConcurrentUploadNum_(maxConcurrentUploadNum),
         uploadThreadPool_(std::move(uploadThreadPool)) {
     VELOX_CHECK_NOT_NULL(client_);
     VELOX_CHECK_NOT_NULL(pool_);
     VELOX_CHECK_NOT_NULL(uploadThreadPool_);
     filesystems::getBucketAndKeyFromPath(path, bucket_, key_);
-    currentPart_ = std::make_unique<velox::dwio::common::DataBuffer<char>>(*pool_);
-    currentPart_->reserve(minPartSize_);
+    currentPart_ = newPartBuffer();
     ensureObjectDoesNotExist();
     createBucketIfMissing();
-    fileSize_ = 0;
   }
 
   ~GlutenS3WriteFile() override {
-    cleanupMultipartUpload();
+    // The upload threads use this object, so they must finish first.
+    waitForUploads();
+    abortMultipartUpload();
   }
 
   void append(std::string_view data) override {
-    VELOX_CHECK(!closed(), "File is closed");
-    if (data.size() + currentPart_->size() >= minPartSize_) {
-      if (uploadState_.partNumber == 0) {
-        createMultipartUploadRequest();
+    checkWritable();
+    try {
+      throwIfUploadFailed();
+      fileSize_ += data.size();
+      while (!data.empty()) {
+        // Upload a full part only when more data follows, so that the part left for close() is never empty.
+        if (currentPart_->size() == minPartSize_) {
+          submitCurrentPart(false);
+        }
+        const auto size = std::min<size_t>(data.size(), minPartSize_ - currentPart_->size());
+        currentPart_->unsafeAppend(data.data(), size);
+        data.remove_prefix(size);
       }
-      upload(data);
-    } else {
-      currentPart_->unsafeAppend(data.data(), data.size());
+    } catch (...) {
+      fail(std::current_exception());
+      throw;
     }
-    fileSize_ += data.size();
   }
 
+  // Does not wait for uploads, but reports the ones that have failed.
   void flush() override {
-    VELOX_CHECK(!closed(), "File is closed");
-    VELOX_CHECK_LT(currentPart_->size(), minPartSize_);
+    checkWritable();
+    try {
+      throwIfUploadFailed();
+    } catch (...) {
+      fail(std::current_exception());
+      throw;
+    }
   }
 
   void close() override {
-    if (closed()) {
+    // A failed file never looks closed: FileSink closes a sink it destroys, even after an append failed.
+    if (error_) {
+      std::rethrow_exception(error_);
+    }
+    if (closed_) {
       return;
     }
-    if (uploadState_.partNumber == 0) {
-      putObjectRequest();
-      currentPart_->clear();
-      return;
-    }
-
     try {
-      RECORD_METRIC_VALUE(filesystems::kMetricS3StartedUploads);
-      uploadPart({currentPart_->data(), currentPart_->size()}, true);
-      waitForAsyncUploads();
-      VELOX_CHECK_EQ(uploadState_.partNumber, uploadState_.completedParts.size());
-      completeMultipartUpload();
-      currentPart_->clear();
+      if (partNumber_ == 0) {
+        putObjectRequest();
+      } else {
+        RECORD_METRIC_VALUE(filesystems::kMetricS3StartedUploads);
+        submitCurrentPart(true);
+        waitForUploads();
+        throwIfUploadFailed();
+        completeMultipartUpload();
+      }
     } catch (...) {
-      abortMultipartUpload();
-      currentPart_->clear();
+      fail(std::current_exception());
       throw;
     }
+    closed_ = true;
+    releaseBuffers();
   }
 
   uint64_t size() const override {
@@ -354,36 +372,47 @@ class GlutenS3WriteFile : public velox::WriteFile {
   }
 
  private:
-  struct UploadState {
-    Aws::Vector<Aws::S3::Model::CompletedPart> completedParts;
-    int64_t partNumber = 0;
-    Aws::String id;
+  using PartBuffer = velox::dwio::common::DataBuffer<char>;
+
+  // A part handed to the upload threads. 'done', 'result' and 'error' are guarded by 'mutex_'.
+  struct InFlightPart {
+    int64_t number;
+    std::unique_ptr<PartBuffer> data;
+    bool done{false};
+    Aws::S3::Model::CompletedPart result;
+    std::exception_ptr error;
   };
 
-  bool closed() const {
-    return currentPart_->capacity() == 0;
+  void checkWritable() const {
+    if (error_) {
+      std::rethrow_exception(error_);
+    }
+    VELOX_CHECK(!closed_, "File is closed");
+  }
+
+  std::unique_ptr<PartBuffer> newPartBuffer() {
+    auto buffer = std::make_unique<PartBuffer>(*pool_);
+    buffer->reserve(minPartSize_);
+    return buffer;
+  }
+
+  // Requires that no upload is running.
+  void releaseBuffers() {
+    inFlightParts_.clear();
+    currentPart_.reset();
+    spareBuffers_.clear();
+  }
+
+  // Makes 'error' the outcome of this file and releases everything it holds.
+  void fail(std::exception_ptr error) noexcept {
+    error_ = std::move(error);
+    waitForUploads();
+    abortMultipartUpload();
+    releaseBuffers();
   }
 
   bool multipartUploadInProgress() const {
-    return !uploadState_.id.empty() && !multipartUploadCompleted_ && !multipartUploadAborted_;
-  }
-
-  void cleanupMultipartUpload() noexcept {
-    if (!multipartUploadInProgress()) {
-      return;
-    }
-
-    if (!uploadFutures_.empty()) {
-      try {
-        waitForAsyncUploads();
-      } catch (const std::exception& e) {
-        LOG(ERROR) << "Failed while waiting for S3 async uploads: " << e.what();
-      } catch (...) {
-        LOG(ERROR) << "Failed while waiting for S3 async uploads.";
-      }
-    }
-
-    abortMultipartUpload();
+    return !uploadId_.empty() && !multipartUploadCompleted_ && !multipartUploadAborted_;
   }
 
   void ensureObjectDoesNotExist() {
@@ -420,7 +449,7 @@ class GlutenS3WriteFile : public velox::WriteFile {
     request.SetContentType(kApplicationOctetStream);
     auto outcome = client_->CreateMultipartUpload(request);
     VELOX_CHECK_AWS_OUTCOME(outcome, "Failed initiating multiple part upload", bucket_, key_);
-    uploadState_.id = outcome.GetResult().GetUploadId();
+    uploadId_ = outcome.GetResult().GetUploadId();
   }
 
   void putObjectRequest() {
@@ -441,12 +470,17 @@ class GlutenS3WriteFile : public velox::WriteFile {
   }
 
   void completeMultipartUpload() {
+    VELOX_CHECK_EQ(partNumber_, completedParts_.size());
+    // Parts finish in any order, but S3 wants them listed in ascending order.
+    std::sort(completedParts_.begin(), completedParts_.end(), [](const auto& left, const auto& right) {
+      return left.GetPartNumber() < right.GetPartNumber();
+    });
     Aws::S3::Model::CompletedMultipartUpload completedUpload;
-    completedUpload.SetParts(uploadState_.completedParts);
+    completedUpload.SetParts(completedParts_);
     Aws::S3::Model::CompleteMultipartUploadRequest request;
     request.SetBucket(filesystems::awsString(bucket_));
     request.SetKey(filesystems::awsString(key_));
-    request.SetUploadId(uploadState_.id);
+    request.SetUploadId(uploadId_);
     request.SetMultipartUpload(std::move(completedUpload));
 
     auto outcome = client_->CompleteMultipartUpload(request);
@@ -468,7 +502,7 @@ class GlutenS3WriteFile : public velox::WriteFile {
       Aws::S3::Model::AbortMultipartUploadRequest request;
       request.SetBucket(filesystems::awsString(bucket_));
       request.SetKey(filesystems::awsString(key_));
-      request.SetUploadId(uploadState_.id);
+      request.SetUploadId(uploadId_);
 
       auto outcome = client_->AbortMultipartUpload(request);
       if (outcome.IsSuccess()) {
@@ -478,7 +512,7 @@ class GlutenS3WriteFile : public velox::WriteFile {
 
       const auto& error = outcome.GetError();
       LOG(ERROR) << "Failed to abort S3 multipart upload: bucket=" << bucket_ << ", key=" << key_
-                 << ", uploadId=" << uploadState_.id << ", message=" << error.GetMessage();
+                 << ", uploadId=" << uploadId_ << ", message=" << error.GetMessage();
     } catch (const std::exception& e) {
       LOG(ERROR) << "Failed to abort S3 multipart upload: " << e.what();
     } catch (...) {
@@ -486,44 +520,108 @@ class GlutenS3WriteFile : public velox::WriteFile {
     }
   }
 
-  void upload(std::string_view data) {
-    auto dataPtr = data.data();
-    auto dataSize = data.size();
-    auto remainingBufferSize = currentPart_->capacity() - currentPart_->size();
-    currentPart_->unsafeAppend(dataPtr, remainingBufferSize);
-    uploadPart({currentPart_->data(), currentPart_->size()});
-    currentPart_->clear();
-    currentPart_->reserve(minPartSize_);
-    dataPtr += remainingBufferSize;
-    dataSize -= remainingBufferSize;
-    while (dataSize > minPartSize_) {
-      uploadPart({dataPtr, minPartSize_});
-      dataPtr += minPartSize_;
-      dataSize -= minPartSize_;
+  // Hands 'currentPart_' to the upload threads. Waits while 'maxConcurrentUploadNum_' parts are in flight, which bounds
+  // the buffers of a file to one more than that.
+  void submitCurrentPart(bool isLast) {
+    if (partNumber_ == 0) {
+      createMultipartUploadRequest();
     }
-    currentPart_->unsafeAppend(dataPtr, dataSize);
+    {
+      std::unique_lock<std::mutex> lock(mutex_);
+      partDone_.wait(lock, [this]() { return inFlightParts_.size() < maxConcurrentUploadNum_ || anyPartDone(); });
+      collectDoneParts();
+    }
+    throwIfUploadFailed();
+
+    std::unique_ptr<PartBuffer> nextPart;
+    if (!isLast) {
+      if (spareBuffers_.empty()) {
+        nextPart = newPartBuffer();
+      } else {
+        nextPart = std::move(spareBuffers_.back());
+        spareBuffers_.pop_back();
+      }
+    }
+
+    auto part = std::make_unique<InFlightPart>();
+    part->number = partNumber_ + 1;
+    part->data = std::move(currentPart_);
+    currentPart_ = std::move(nextPart);
+    auto* partToUpload = part.get();
+    inFlightParts_.push_back(std::move(part));
+    try {
+      uploadThreadPool_->add([this, partToUpload]() { runUpload(*partToUpload); });
+    } catch (...) {
+      // Nothing will run for this part, so nothing may wait for it.
+      inFlightParts_.pop_back();
+      throw;
+    }
+    ++partNumber_;
   }
 
-  void uploadPart(std::string_view part, bool isLast = false) {
-    VELOX_CHECK(isLast || part.size() == minPartSize_);
-    uploadThrottle_->wait();
-    const int64_t partNumber = ++uploadState_.partNumber;
-    auto uploadId = uploadState_.id;
-    auto partData = std::make_shared<std::string>(part.data(), part.size());
-    uploadFutures_.emplace_back(
-        folly::via(uploadThreadPool_.get(), [this, uploadId, partNumber, partData = std::move(partData)]() {
-          SCOPE_EXIT {
-            uploadThrottle_->post();
-          };
-          return uploadPartSeq(uploadId, partNumber, *partData);
-        }));
+  // Runs on an upload thread. The writer waits for 'done' before it frees 'part' or this object.
+  void runUpload(InFlightPart& part) noexcept {
+    Aws::S3::Model::CompletedPart result;
+    std::exception_ptr error;
+    try {
+      result = uploadPart(part.number, {part.data->data(), part.data->size()});
+    } catch (...) {
+      error = std::current_exception();
+    }
+    // Notify under the lock: the writer may destroy this object as soon as it can take it.
+    std::lock_guard<std::mutex> lock(mutex_);
+    part.result = std::move(result);
+    part.error = std::move(error);
+    part.done = true;
+    partDone_.notify_one();
   }
 
-  Aws::S3::Model::CompletedPart uploadPartSeq(const Aws::String& uploadId, int64_t partNumber, std::string_view part) {
+  // Requires 'mutex_'.
+  bool anyPartDone() const {
+    return std::any_of(inFlightParts_.begin(), inFlightParts_.end(), [](const auto& part) { return part->done; });
+  }
+
+  // Takes the outcome and the buffer of every finished part. Requires 'mutex_'.
+  void collectDoneParts() {
+    for (auto it = inFlightParts_.begin(); it != inFlightParts_.end();) {
+      auto& part = **it;
+      if (!part.done) {
+        ++it;
+        continue;
+      }
+      if (!part.error) {
+        completedParts_.push_back(std::move(part.result));
+      } else if (!uploadError_) {
+        uploadError_ = part.error;
+      }
+      part.data->resize(0);
+      spareBuffers_.push_back(std::move(part.data));
+      it = inFlightParts_.erase(it);
+    }
+  }
+
+  void throwIfUploadFailed() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      collectDoneParts();
+    }
+    if (uploadError_) {
+      std::rethrow_exception(uploadError_);
+    }
+  }
+
+  void waitForUploads() noexcept {
+    std::unique_lock<std::mutex> lock(mutex_);
+    partDone_.wait(lock, [this]() {
+      return std::all_of(inFlightParts_.begin(), inFlightParts_.end(), [](const auto& part) { return part->done; });
+    });
+  }
+
+  Aws::S3::Model::CompletedPart uploadPart(int64_t partNumber, std::string_view part) {
     Aws::S3::Model::UploadPartRequest request;
     request.SetBucket(filesystems::awsString(bucket_));
     request.SetKey(filesystems::awsString(key_));
-    request.SetUploadId(uploadId);
+    request.SetUploadId(uploadId_);
     request.SetPartNumber(partNumber);
     request.SetContentLength(part.size());
     request.SetBody(std::make_shared<filesystems::StringViewStream>(part.data(), part.size()));
@@ -540,49 +638,35 @@ class GlutenS3WriteFile : public velox::WriteFile {
     return completedPart;
   }
 
-  void waitForAsyncUploads() {
-    if (uploadFutures_.empty()) {
-      return;
-    }
-
-    auto results = folly::collectAll(std::move(uploadFutures_)).get();
-    uploadFutures_.clear();
-    std::exception_ptr firstException;
-    for (auto& result : results) {
-      if (result.hasException()) {
-        if (!firstException) {
-          try {
-            result.throwUnlessValue();
-          } catch (...) {
-            firstException = std::current_exception();
-          }
-        }
-        continue;
-      }
-      uploadState_.completedParts.push_back(std::move(result.value()));
-    }
-    std::sort(
-        uploadState_.completedParts.begin(),
-        uploadState_.completedParts.end(),
-        [](const auto& left, const auto& right) { return left.GetPartNumber() < right.GetPartNumber(); });
-    if (firstException) {
-      std::rethrow_exception(firstException);
-    }
-  }
-
-  Aws::S3::S3Client* const client_;
+  const std::shared_ptr<Aws::S3::S3Client> client_;
   velox::memory::MemoryPool* const pool_;
-  std::unique_ptr<velox::dwio::common::DataBuffer<char>> currentPart_;
+  const size_t minPartSize_;
+  const uint32_t maxConcurrentUploadNum_;
+  const std::shared_ptr<folly::CPUThreadPoolExecutor> uploadThreadPool_;
   std::string bucket_;
   std::string key_;
-  size_t fileSize_ = -1;
-  const size_t minPartSize_;
-  UploadState uploadState_;
-  std::unique_ptr<folly::ThrottledLifoSem> uploadThrottle_;
-  std::shared_ptr<folly::CPUThreadPoolExecutor> uploadThreadPool_;
-  std::vector<folly::Future<Aws::S3::Model::CompletedPart>> uploadFutures_;
-  bool multipartUploadCompleted_ = false;
-  bool multipartUploadAborted_ = false;
+  uint64_t fileSize_{0};
+  bool closed_{false};
+  // Set once an append, flush or close has failed. Every later call reports it again.
+  std::exception_ptr error_;
+
+  Aws::String uploadId_;
+  bool multipartUploadCompleted_{false};
+  bool multipartUploadAborted_{false};
+  // Number of the last part submitted.
+  int64_t partNumber_{0};
+  Aws::Vector<Aws::S3::Model::CompletedPart> completedParts_;
+  // First error of an upload thread.
+  std::exception_ptr uploadError_;
+
+  std::unique_ptr<PartBuffer> currentPart_;
+  // Buffers of finished parts, reused for the next ones.
+  std::vector<std::unique_ptr<PartBuffer>> spareBuffers_;
+
+  std::mutex mutex_;
+  std::condition_variable partDone_;
+  // Only the writer changes the list.
+  std::vector<std::unique_ptr<InFlightPart>> inFlightParts_;
 };
 
 std::shared_ptr<filesystems::FileSystem> glutenS3FileSystemFactory(
@@ -617,12 +701,12 @@ std::shared_ptr<folly::CPUThreadPoolExecutor> GlutenS3FileSystem::uploadThreadPo
   return uploadThreadPool_;
 }
 
-Aws::S3::S3Client* GlutenS3FileSystem::writeClient() {
+std::shared_ptr<Aws::S3::S3Client> GlutenS3FileSystem::writeClient() {
   std::lock_guard<std::mutex> l(writeClientMutex_);
   if (!writeClient_) {
     writeClient_ = createWriteClient(s3Config_);
   }
-  return writeClient_.get();
+  return writeClient_;
 }
 
 std::unique_ptr<velox::WriteFile> GlutenS3FileSystem::openFileForWrite(
@@ -637,8 +721,8 @@ std::unique_ptr<velox::WriteFile> GlutenS3FileSystem::openFileForWrite(
       getUInt32S3Config(config_, bucketName_, kMaxConcurrentUploadNum, kDefaultMaxConcurrentUploadNum);
   const auto uploadThreads = getUInt32S3Config(config_, bucketName_, kUploadThreads, kDefaultUploadThreads);
   VELOX_USER_CHECK_GT(
-      maxConcurrentUploadNum, 0, "The hive.s3.max-concurrent-upload-num S3 configuration must be greater than 0.");
-  VELOX_USER_CHECK_GT(uploadThreads, 0, "The hive.s3.upload-threads S3 configuration must be greater than 0.");
+      maxConcurrentUploadNum, 0, "The s3.max-concurrent-upload-num S3 configuration must be greater than 0.");
+  VELOX_USER_CHECK_GT(uploadThreads, 0, "The s3.upload-threads S3 configuration must be greater than 0.");
 
   const auto path = filesystems::getPath(s3Path);
   return std::make_unique<GlutenS3WriteFile>(

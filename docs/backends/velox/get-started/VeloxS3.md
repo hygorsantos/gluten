@@ -67,9 +67,14 @@ You can set the log location by setting the `spark.gluten.velox.s3LogLocation` c
 You can enable asynchronous multipart part upload by setting `spark.gluten.velox.s3UploadPartAsync` to `true`.
 Use `spark.gluten.velox.s3MaxConcurrentUploadNum` to control the maximum number of in-flight part uploads per file,
 and `spark.gluten.velox.s3UploadThreads` to control the shared upload thread pool size.
+A file holds at most `s3MaxConcurrentUploadNum` + 1 part buffers of `spark.gluten.velox.s3.min-part-size` (10MB by
+default) in off-heap memory, against one buffer when uploads are synchronous. With the defaults that is up to 50MB for
+each file a task has open, so lower the concurrency when a task writes many partitions at once.
+Keep `s3UploadThreads` at or below `spark.hadoop.fs.s3a.connection.maximum` (25 by default), otherwise upload threads
+wait for a connection.
 These settings apply to all buckets by default. To override a single bucket, use Velox's bucket-specific S3 keys through
 Gluten's static backend pass-through prefix, for example
-`spark.gluten.velox.hive.s3.bucket.my-bucket.part-upload-async`.
+`spark.gluten.velox.s3.bucket.my-bucket.part-upload-async`.
 
 # Known Limitation: Cross-Region S3 Access
 
