@@ -567,6 +567,29 @@ class DeltaNativeWriteSuite extends DeltaSQLCommandTest {
     }
   }
 
+  test("native INSERT runs its query like DataFrameWriter.save, without row conversions") {
+    withNativeWriteOffloadConf {
+      withTempDir {
+        dir =>
+          val path = dir.getCanonicalPath
+          val query = "SELECT id, concat('v', id) AS s FROM (SELECT id FROM src WHERE id > 1)"
+          withTable("src") {
+            spark.range(10).write.format("parquet").saveAsTable("src")
+            def nodes(write: => Unit): Seq[String] = {
+              GlutenDeltaFileFormatWriter.clearExecutedPlanForTesting()
+              write
+              assert(!writerPlan.treeString.contains("ColumnarToRow"), writerPlan)
+              assert(!writerPlan.treeString.contains("RowToVelox"), writerPlan)
+              writerPlan.collect { case p => p.nodeName }
+            }
+            val save = nodes(spark.sql(query).write.format("delta").save(path))
+            assert(nodes(sql(s"INSERT INTO delta.`$path` $query")) == save)
+            assert(nodes(sql(s"INSERT OVERWRITE delta.`$path` $query")) == save)
+          }
+      }
+    }
+  }
+
   test("native delta write keeps DeltaInvariantCheckerExec for CHECK constraints") {
     withNativeWriteOffloadConf {
       withTempDir {

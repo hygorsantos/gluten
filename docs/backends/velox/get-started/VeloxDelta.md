@@ -138,7 +138,7 @@ PartialOffload
 INSERT INTO t SELECT id, name FROM source WHERE length(name) = 1;
 ```
 
-SQL `INSERT` on a Delta table plans as a write node Gluten does not wrap for native write: `AppendDataExecV1` for `INSERT INTO`, `OverwriteByExpressionExecV1` for `INSERT OVERWRITE`, or Delta Lake's `DeltaDynamicPartitionOverwriteCommand` for a dynamic partition overwrite. Gluten wraps only the commands marked Offload in [Write commands](#write-commands). So Delta's writer writes the files of `INSERT`, even with native write on. The `SELECT` can still run in Velox. To append with Velox's writer, use `df.write.format("delta").mode("append").save(path)`. From code.
+With native write on, Spark 4.x runs `INSERT` in a Gluten transaction and Velox writes its files, under the same checks as the other commands marked Offload in [Write commands](#write-commands). On Spark 3.5, Delta's writer writes the files of `INSERT`, because Spark 3.5 native write lacks the checks in [Native write on Spark 4.x](#native-write-on-spark-4x). There, to append with Velox's writer, use `df.write.format("delta").mode("append").save(path)`. The `SELECT` can run in Velox in both cases. The Spark 3.5 behavior is from code.
 
 Fallback
 
@@ -146,7 +146,7 @@ Fallback
 INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c');
 ```
 
-With the default `spark.gluten.sql.columnar.localTableScan=false`, the `VALUES` scan runs on Spark. Delta's writer writes the files. From code.
+With the default `spark.gluten.sql.columnar.localTableScan=false`, the `VALUES` scan runs on Spark. With native write on, Spark 4.x converts its rows and Velox writes the files (seen on 4.1). Otherwise Delta's writer writes them (from code).
 
 Offload
 
@@ -235,10 +235,10 @@ the command plan or values reconstructed from the Delta log.
 | `UPDATE` | `DeltaTable.update()` | Offload | On a table with deletion vectors, Velox writes only the updated rows. |
 | `DELETE` | `DeltaTable.delete()` | Offload (from code on 4.1), PartialOffload when it writes deletion vectors (from code on 4.1), Fallback when it is metadata-only (from code) | Velox writes the rewritten files. A deletion-vector DELETE and a metadata-only DELETE write no data files. |
 | `OPTIMIZE`, `OPTIMIZE ... WHERE` | `DeltaTable.optimize().executeCompaction()`, with or without `where(...)` | Offload | Bin-packing, by path or by name. |
-| `OPTIMIZE ... ZORDER BY`, `OPTIMIZE ... FULL`, `OPTIMIZE` on a liquid-clustered table | | PartialOffload | From code. |
+| `OPTIMIZE ... ZORDER BY` on a table without liquid clustering | | Offload on Spark 4.x, PartialOffload on Spark 3.5 | Seen on 4.1. |
+| `OPTIMIZE ... FULL`, `OPTIMIZE` on a liquid-clustered table | | PartialOffload | From code. |
 | `REORG TABLE ... APPLY (PURGE)`, `REORG TABLE ... APPLY (UPGRADE UNIFORM ...)` | | PartialOffload | From code. |
-| `INSERT INTO ... SELECT`, `INSERT OVERWRITE`, `INSERT INTO ... REPLACE WHERE` | | PartialOffload | From code. To append natively, use `save(path)` in append mode. |
-| | `insertInto(t)`, `saveAsTable(t)` in append mode on an existing table, `writeTo(t).append()`, `overwrite(condition)`, `overwritePartitions()` | PartialOffload | From code. |
+| `INSERT INTO`, `INSERT OVERWRITE` (static and dynamic), `INSERT INTO ... REPLACE WHERE` | `insertInto(t)`, `saveAsTable(t)` in append mode on an existing table, `writeTo(t).append()`, `overwrite(condition)`, `overwritePartitions()` | Offload on Spark 4.x, PartialOffload on Spark 3.5 | `VeloxDelta4InsertSuite` compares these writes with Delta's writer. On Spark 3.5, to append natively, use `save(path)` in append mode (from code). |
 | `MERGE INTO` | | PartialOffload | Scans, the DML target scan and joins can run in Velox. On Spark 3.5 and 4.0, Gluten's tests check that a deletion-vector MERGE runs a scan of the target table in Velox. The other cases are from code. Native MERGE write is in progress in [#13324](https://github.com/apache/gluten/pull/13324). |
 | | `writeStream.format("delta")` | PartialOffload | Inside `foreachBatch`, batch writes follow the rows above. From code. |
 
@@ -249,7 +249,7 @@ With native write on, `DESCRIBE HISTORY` operation metrics of `save(path)`, UPDA
 | Feature | Status | Notes |
 |---|---|---|
 | Optimized write | Offload | In the commands marked Offload, the rebalancing shuffle runs in Velox. If it fails validation, Delta's shuffle is used. Both are from code. `OPTIMIZE` never uses it. |
-| Auto compaction | Offload after native writes, PartialOffload after other writes | Compacts natively written tables (seen on 4.1). The auto compaction tests that fail in the nightly job fail because its `spark.default.parallelism=1` makes their first write produce one file (from code). After a native write, the compaction runs in a Gluten transaction (from code). After INSERT, MERGE or streaming writes, Delta's writer compacts (from code). Delta Lake 2.4.0 has no auto compaction. |
+| Auto compaction | Offload after native writes, PartialOffload after other writes | Compacts natively written tables (seen on 4.1). The auto compaction tests that fail in the nightly job fail because its `spark.default.parallelism=1` makes their first write produce one file (from code). After a native write, the compaction runs in a Gluten transaction (from code). That includes INSERT on Spark 4.x. After MERGE or streaming writes, and after INSERT on Spark 3.5, Delta's writer compacts (from code). Delta Lake 2.4.0 has no auto compaction. |
 
 ## Reading
 ### Read data
@@ -445,7 +445,7 @@ The `mergeSchema` and `overwriteSchema` rows need native write on Spark 3.5 or 4
 |---|---|---|
 | `mergeSchema` with `save(path)` | Offload | Velox writes the evolved schema (from code). On Spark 3.5 and 4.0, the copied `DeltaSuite` checks the results of a `mergeSchema` overwrite. Delta Lake's `SchemaEnforcementWithPathSuite` passes (seen on 4.1). |
 | `overwriteSchema` with `save(path)` | Offload | Delta applies the change before the write. From code. Delta Lake's `SchemaEnforcementWithPathSuite` passes (seen on 4.1). |
-| Schema evolution in SQL `INSERT` | PartialOffload | From code. |
+| Schema evolution in SQL `INSERT` | Offload on Spark 4.x, PartialOffload on Spark 3.5 | On Spark 4.x, Velox writes the evolved schema (seen on 4.1). Spark 3.5 is from code. |
 | Schema evolution in `MERGE` | PartialOffload, Exception for some STRUCT map key changes | The merged table contents match Delta Lake. Some STRUCT map key changes fail in Velox (see [MERGE, UPDATE and DELETE problems](#merge-update-and-delete-problems)). The two TIMESTAMP_NTZ widening tests fail before the MERGE runs, in a setup write of TIMESTAMP_NTZ values. Seen on 4.1. |
 | `RENAME COLUMN` with column mapping | Offload in name mode, Fallback in id mode | Reads after top-level and nested renames return correct results. After a top-level rename, partition pruning and file skipping still work. |
 | `DROP COLUMN` with column mapping | Offload in name mode, Fallback in id mode | The drop is a metadata-only commit. Reads after the drop run in Velox for name mode and Spark for id mode. Both are from code. Delta Lake's `DeltaDropColumnSuite` passes (seen on 4.1). |
@@ -535,7 +535,7 @@ The three `spark.gluten.sql.columnar.backend.velox.delta.*` options are read per
 
 ### Catalogs
 
-Gluten does not change DeltaCatalog. `CREATE TABLE ... AS SELECT` and `REPLACE TABLE ... AS SELECT` are written natively only through a DeltaCatalog (from code). With native write on, `UPDATE`, `DELETE`, plain `OPTIMIZE` and `save(path)` are written natively with any catalog (from code).
+Gluten does not change DeltaCatalog. `CREATE TABLE ... AS SELECT` and `REPLACE TABLE ... AS SELECT` are written natively only through a DeltaCatalog (from code). With native write on, `UPDATE`, `DELETE`, plain `OPTIMIZE` and `save(path)` are written natively with any catalog, and so is `INSERT` on Spark 4.x when the catalog returns Delta Lake's `DeltaTableV2` (from code).
 
 ### SQL Extensions
 Fallback
@@ -567,7 +567,7 @@ A blank cell means unknown.
 | spark.sql.parquet.outputTimestampType | INT96 | Ignored by native writes on Spark 3.5. On Spark 4.x, writes with TIMESTAMP columns fall back unless it is `TIMESTAMP_MICROS`. From code. See [Natively written files](#natively-written-files). | ⚠️ |
 | spark.sql.parquet.writeLegacyFormat | false | Native writes apply it to DECIMAL only. On Spark 4.x, writes with array or map columns fall back when it is set. From code. See [Natively written files](#natively-written-files). | ⚠️ |
 | spark.sql.caseSensitive | false | When false, native writes lowercase nested struct field names. From code. | ⚠️ |
-| spark.sql.sources.partitionOverwriteMode | STATIC | With native write on, Velox writes the files of a dynamic overwrite through `save(path)` (from code). The results are correct (seen on 4.1). | ✅ |
+| spark.sql.sources.partitionOverwriteMode | STATIC | With native write on, Velox writes the files of a dynamic overwrite through `save(path)` (from code) and, on Spark 4.x, `INSERT OVERWRITE`. The results are correct (seen on 4.1). | ✅ |
 | spark.databricks.delta.deletionVectors.useMetadataRowIndex | true | When false, scans that read Delta's generated deletion vector columns fall back. See [Deletion vectors](#deletion-vectors). | ⚠️ |
 | spark.databricks.delta.stats.collect | true | Native writes compute file statistics in Velox (checked on Spark 3.5). See [Write problems](#write-problems). | ⚠️ |
 | spark.databricks.delta.stats.skipping | true | Delta skips files by statistics before the scan runs. The scan offloads either way. When false, Delta Lake rejects reads of a table with deletion vectors (seen on 4.1, see [Deletion vectors](#deletion-vectors)). | 🚫 |
@@ -607,7 +607,7 @@ A blank cell means unknown.
 | --- | --- | --- | --- |
 | compression | spark.sql.parquet.compression.codec | Native writes support the codecs in [Natively written files](#natively-written-files). On Spark 4.x, other codecs make the write fall back (from code). | ⚠️ |
 | maxRecordsPerFile | spark.sql.files.maxRecordsPerFile | Exact on partitioned native writes. On unpartitioned tables, Spark 4.x falls back (from code); for Spark 3.5, see [Write problems](#write-problems). | ⚠️ |
-| partitionOverwriteMode | spark.sql.sources.partitionOverwriteMode | `dynamic` works through `save(path)`. `INSERT OVERWRITE` and `insertInto` use Delta's writer (from code). | ✅ |
+| partitionOverwriteMode | spark.sql.sources.partitionOverwriteMode | `dynamic` works through `save(path)` and, on Spark 4.x, through `INSERT OVERWRITE` and `insertInto`. On Spark 3.5 those two use Delta's writer (from code). | ✅ |
 | replaceWhere | (none) | A violating partitioned native write raises `DELTA_REPLACE_WHERE_MISMATCH` (seen on 4.1) and commits nothing (from code). See [Error types](#error-types). | ✅ |
 | mergeSchema | spark.databricks.delta.schema.autoMerge.enabled | Delta applies the schema change before the write. With native write on, Velox writes the evolved schema through `save(path)` (see [Schema evolution](#schema-evolution)). | ✅ |
 | overwriteSchema | false | Delta applies the schema change before the write. With native write on, Velox writes the files of `save(path)` (see [Schema evolution](#schema-evolution)). | ✅ |

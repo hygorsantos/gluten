@@ -729,7 +729,6 @@ class VeloxDelta4WriteSuite extends QueryTest with DeltaSQLCommandTest {
             .range(10)
             .selectExpr("id", "CAST(timestamp_seconds(1704067200 + id) AS TIMESTAMP_NTZ) AS ts")
             .selectExpr("id", s"$column AS ts")
-          // A DataFrame write, which Gluten offloads; plain INSERT INTO is never offloaded.
           data.coalesce(1).write.format("delta").save(path)
 
           footers(path).foreach {
